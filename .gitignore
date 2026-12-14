@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.db
+*.xlsx
+.env
+outbox/
+.pytest_cache/
+*.egg-info/
+build/
+dist/

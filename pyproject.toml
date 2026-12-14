@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "price-alert-engine"
+version = "0.1.0"
+description = "Price and stock alert rule engine over periodic product snapshots with SQLite history, cooldown de-duplication, and multi-channel notifications"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [
+    { name = "Iver Santiago Rincon Prada" },
+]
+dependencies = [
+    "pandas>=2.0",
+    "openpyxl>=3.1",
+    "requests>=2.31",
+]
+
+[project.scripts]
+price-alerts = "price_alerts.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/soyangusmacgyver/price-alert-engine"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

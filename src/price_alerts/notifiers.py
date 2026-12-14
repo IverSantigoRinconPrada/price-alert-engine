@@ -1,0 +1,168 @@
+"""Notification builders and the offline file outbox.
+
+``build_slack_payload`` and ``build_email_draft`` are pure functions.
+``FileNotifier`` writes drafts to a local outbox directory (``.jsonl`` and
+``.eml`` files) so nothing leaves the machine.  ``post_webhook`` performs a
+real HTTP POST, but only when a caller explicitly passes a URL.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from pathlib import Path
+
+import requests
+
+
+def _fmt_price(value):
+    return "n/a" if value is None else f"{float(value):.2f}"
+
+
+def build_slack_payload(event, channel=None):
+    """Build a Slack incoming-webhook payload dict for one alert event."""
+    sku = event.get("sku", "")
+    name = event.get("product_name") or sku
+    rule = event.get("rule_type", "")
+    message = event.get("message") or f"{name} ({sku}) triggered {rule}."
+    payload = {
+        "text": f"[{rule}] {message}",
+        "blocks": [
+            {
+                "type": "header",
+                "text": {"type": "plain_text", "text": f"Price alert: {rule}"},
+            },
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": message},
+            },
+            {
+                "type": "section",
+                "fields": [
+                    {"type": "mrkdwn", "text": f"*SKU:*\n{sku}"},
+                    {"type": "mrkdwn", "text": f"*Product:*\n{name}"},
+                    {"type": "mrkdwn", "text": f"*Previous price:*\n{_fmt_price(event.get('previous_price'))}"},
+                    {"type": "mrkdwn", "text": f"*Current price:*\n{_fmt_price(event.get('current_price'))}"},
+                    {"type": "mrkdwn", "text": f"*In stock:*\n{event.get('current_in_stock')}"},
+                    {"type": "mrkdwn", "text": f"*Batch:*\n{event.get('batch_id', '')}"},
+                ],
+            },
+        ],
+    }
+    if channel:
+        payload["channel"] = channel
+    return payload
+
+
+def build_email_draft(event, from_address="price-alerts@localhost", to_address=None):
+    """Build a complete RFC-822 style ``.eml`` draft string for one event."""
+    sku = event.get("sku", "")
+    name = event.get("product_name") or sku
+    rule = event.get("rule_type", "")
+    recipient = to_address or event.get("recipient") or "alerts@example.com"
+    sender = event.get("sender") or from_address
+    subject = f"[{rule}] {name} ({sku})"
+    date = event.get("timestamp") or event.get("created_at") or ""
+    lines = [
+        f"From: {sender}",
+        f"To: {recipient}",
+        f"Subject: {subject}",
+        f"Date: {date}",
+        "MIME-Version: 1.0",
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        event.get("message") or subject,
+        "",
+        f"SKU: {sku}",
+        f"Product: {name}",
+        f"Rule: {rule}",
+        f"Batch: {event.get('batch_id', '')}",
+        f"Previous price: {_fmt_price(event.get('previous_price'))}",
+        f"Current price: {_fmt_price(event.get('current_price'))}",
+        f"Previous in stock: {event.get('previous_in_stock')}",
+        f"Current in stock: {event.get('current_in_stock')}",
+        f"Timestamp: {date}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def build_email_payload(event, to_address=None):
+    """Structured email payload (headers + body) for SMTP/Gmail integrations."""
+    text = build_email_draft(event, to_address=to_address)
+    head, _, body = text.partition("\n\n")
+    headers = {}
+    for line in head.splitlines():
+        if ": " in line:
+            key, value = line.split(": ", 1)
+            headers[key] = value
+    return {"headers": headers, "subject": headers.get("Subject", ""), "body": body, "text": text}
+
+
+def _safe_slug(text):
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(text)).strip("-")
+    return slug or "alert"
+
+
+class FileNotifier:
+    """Writes alert drafts to a local outbox directory; never uses network."""
+
+    def __init__(self, outbox_dir="outbox"):
+        self.outbox_dir = Path(outbox_dir)
+        self.outbox_dir.mkdir(parents=True, exist_ok=True)
+
+    def notify(self, event):
+        """Write one event as JSONL + .eml files; return the paths written."""
+        self.outbox_dir.mkdir(parents=True, exist_ok=True)
+        stamp = _safe_slug(event.get("timestamp") or event.get("created_at") or "2026-01-01T00-00-00")
+        base = f"{_safe_slug(event.get('sku', 'unknown'))}_{_safe_slug(event.get('rule_type', 'alert'))}_{stamp}_{uuid.uuid4().hex[:8]}"
+        eml_path = self.outbox_dir / f"{base}.eml"
+        jsonl_path = self.outbox_dir / "notifications.jsonl"
+        eml_path.write_text(build_email_draft(event), encoding="utf-8")
+        record = dict(event)
+        record["slack_payload"] = build_slack_payload(event)
+        with jsonl_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, default=str) + "\n")
+        return {"eml": str(eml_path), "jsonl": str(jsonl_path)}
+
+    send = notify
+
+    def notify_all(self, events):
+        return [self.notify(event) for event in events]
+
+    send_all = notify_all
+    dispatch = notify_all
+
+
+class SlackNotifier:
+    """Builds Slack payloads; posts only if a webhook URL is configured."""
+
+    def __init__(self, webhook_url=None):
+        self.webhook_url = webhook_url
+
+    def notify(self, event):
+        payload = build_slack_payload(event)
+        if self.webhook_url:
+            return post_webhook(self.webhook_url, payload)
+        return payload
+
+
+class WebhookNotifier:
+    """Posts events to a webhook, but only when a URL was explicitly set."""
+
+    def __init__(self, url=None):
+        self.url = url
+
+    def notify(self, event):
+        payload = build_slack_payload(event)
+        if not self.url:
+            return payload
+        return post_webhook(self.url, payload)
+
+
+def post_webhook(url, payload, timeout=10):
+    """POST ``payload`` as JSON to ``url``.  Explicit opt-in only."""
+    if not url:
+        raise ValueError("post_webhook requires an explicit url")
+    response = requests.post(url, json=payload, timeout=timeout)
+    return {"status_code": response.status_code, "ok": response.ok}
