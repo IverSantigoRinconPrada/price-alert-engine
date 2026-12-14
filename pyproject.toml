@@ -22,7 +22,9 @@ dependencies = [
 price-alerts = "price_alerts.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/soyangusmacgyver/price-alert-engine"
+Homepage = "https://github.com/IverSantigoRinconPrada/price-alert-engine"
+Repository = "https://github.com/IverSantigoRinconPrada/price-alert-engine"
+Issues = "https://github.com/IverSantigoRinconPrada/price-alert-engine/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,3 +1,8 @@
+---
+name: price-alert-engine
+description: Evaluate price and stock alert rules over periodic product snapshots with SQLite history, cooldown de-duplication, offline notifications and an importable n8n workflow. Use for price-drop or threshold alerts, stockout and back-in-stock detection, and new-product alerts.
+---
+
 # price-alert-engine — Skill Brief
 
 Use this package to evaluate price/stock alert rules over periodic product
