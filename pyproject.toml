@@ -18,6 +18,11 @@ dependencies = [
     "requests>=2.31",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+]
+
 [project.scripts]
 price-alerts = "price_alerts.cli:main"
 

@@ -4,6 +4,7 @@
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 ![Version](https://img.shields.io/badge/version-0.1.0-blue)
 ![Tests](https://img.shields.io/badge/tests-pytest-brightgreen)
+[![CI](https://github.com/IverSantigoRinconPrada/price-alert-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/IverSantigoRinconPrada/price-alert-engine/actions/workflows/ci.yml)
 
 A price and stock alert rule engine over periodic product snapshots. It watches
 products, compares each new snapshot against the previous one per SKU, stores
