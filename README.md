@@ -89,6 +89,37 @@ batch_id,sku,product_name,price,in_stock,captured_at
 2026-02-15,AUR-100,Aurora Wireless Headphones,69.00,true,2026-02-15T09:00:00
 ```
 
+### Edge cases & validation
+
+- **Missing CSV columns:** watches require `sku`; snapshots require
+  `sku,price,in_stock`. A CSV missing any of them raises `ValueError`
+  naming the missing column(s) — no bare `KeyError` deep in the engine.
+  A header-only CSV is valid and evaluates as an empty batch (0 alerts).
+- **Empty batch:** evaluating 0 snapshots ingests 0 rows, generates 0
+  alerts, and still registers the `batch_id` (replays stay idempotent).
+- **Cooldown boundary:** an event at exactly `cooldown_hours` after the
+  previous one fires again (`elapsed >= cooldown`); one second before
+  expiry it is suppressed.
+- **Replay after reopen:** re-running a `batch_id` after closing and
+  reopening the SQLite DB is still a no-op (`idempotent=True`).
+- **Prices:** missing/non-numeric/NaN/infinite prices are treated as
+  missing (`None`, stored as SQL `NULL`). Percentage rules need a
+  previous price `> 0` (zero/negative baselines never divide by zero).
+  A negative or zero current price is stored as-is and can fire
+  `price_below_threshold` against a positive threshold.
+- **Stock:** missing/`None`/empty `in_stock` is treated as out-of-stock
+  (`False`) consistently in rules and engine storage.
+- **Timestamps:** a snapshot row with a present but malformed
+  `captured_at` is skipped (not ingested) and counted in the batch
+  summary as `skipped_rows` / `skipped_invalid_timestamps`. A malformed
+  batch clock (`now=`) instead raises `ValueError`, since no row can be
+  evaluated without a valid evaluation time.
+- **Notifier failures:** `FileNotifier.notify_all` attempts every event;
+  failures are logged, appended to `outbox/failures.jsonl`, exposed via
+  `FileNotifier.failures`, and returned as `{"ok": False, ...}` entries —
+  never swallowed silently. `post_webhook` logs only scheme+host+exception
+  type (never the full URL, which may carry a token) and re-raises.
+
 ## Demo results
 
 With the bundled sample data the 2026-02-15 batch produces **6 alerts**:

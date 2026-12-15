@@ -73,10 +73,10 @@ def test_post_webhook_uses_mocked_requests_only_when_called(monkeypatch):
     build_slack_payload(EVENT)
     build_email_draft(EVENT)
     assert calls == []
-    result = post_webhook("https://hooks.example.invalid/services/TEST", {"text": "hi"})
+    result = post_webhook("https://hooks.example.com/services/TEST", {"text": "hi"})
     assert result == {"status_code": 204, "ok": True}
     assert len(calls) == 1
-    assert calls[0][0].startswith("https://hooks.example.invalid/")
+    assert calls[0][0].startswith("https://hooks.example.com/")
 
 
 def test_post_webhook_requires_explicit_url():

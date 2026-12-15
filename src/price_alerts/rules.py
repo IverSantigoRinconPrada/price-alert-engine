@@ -16,9 +16,23 @@ Watch config keys (aliases in parentheses are also accepted)::
     alert_on_back_in_stock       bool, default True
     alert_on_new_product         bool, default False
     cooldown_hours               handled by the engine, ignored here
+
+Edge semantics (no crashes on dirty snapshot data):
+
+* Missing, non-numeric, NaN or infinite prices are treated as missing
+  (``None``); numeric rules that need the value are then skipped.
+* Percentage-change rules need a positive previous price.  A previous
+  price of zero or less yields no percentage change, so a spike/drop
+  never fires off a zero/negative baseline (no division by zero).
+  A negative *current* price is stored as-is and can fire
+  ``price_below_threshold`` (and a drop vs a positive previous price).
+* Missing/``None``/empty ``in_stock`` is treated as out-of-stock
+  (``False``), matching the engine's storage of snapshots.
 """
 
 from __future__ import annotations
+
+import math
 
 
 def _get(mapping, *keys, default=None):
@@ -34,6 +48,8 @@ def parse_bool(value, default=False):
         return default
     if isinstance(value, bool):
         return value
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
     if isinstance(value, (int, float)):
         return bool(value)
     text = str(value).strip().lower()
@@ -45,16 +61,20 @@ def parse_bool(value, default=False):
 
 
 def _to_float(value):
+    # Missing/non-numeric/non-finite prices become None (rule skipped);
+    # this coercion is intentional and documented, not a swallowed error.
     if value is None or value == "":
         return None
     try:
-        return float(value)
+        result = float(value)
     except (TypeError, ValueError):
         return None
+    return result if math.isfinite(result) else None
 
 
 def _pct_change(previous, current):
-    if previous is None or current is None or previous == 0:
+    # A zero/negative baseline has no meaningful percentage change.
+    if previous is None or current is None or previous <= 0:
         return None
     return (current - previous) / previous * 100.0
 

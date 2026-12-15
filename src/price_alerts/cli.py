@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import sys
 from collections import Counter
 from pathlib import Path
 
-from .engine import AlertEngine
+from .engine import REQUIRED_SNAPSHOT_COLUMNS, AlertEngine, _parse_dt, validate_csv_columns
 from .notifiers import FileNotifier
 
 # Demo seed data (2026).  Batch 2026-02-15 triggers, by construction:
@@ -83,20 +84,48 @@ def write_report(db_path, output):
 
 def load_snapshots_csv(path, batch_id=None):
     with open(path, newline="", encoding="utf-8-sig") as handle:
-        rows = list(csv.DictReader(handle))
+        reader = csv.DictReader(handle)
+        validate_csv_columns(
+            reader.fieldnames, REQUIRED_SNAPSHOT_COLUMNS, "snapshots", str(path)
+        )
+        rows = list(reader)
     if batch_id and rows and "batch_id" in rows[0]:
         rows = [r for r in rows if str(r.get("batch_id")) == str(batch_id)]
     return rows
 
 
+def _first_valid_timestamp(snapshots):
+    """First parseable ``captured_at`` in a batch, else None (engine counts skips)."""
+    for snap in snapshots or []:
+        raw = snap.get("captured_at") if isinstance(snap, dict) else None
+        if raw is not None and raw != "" and _parse_dt(raw) is not None:
+            return str(raw)
+    return None
+
+
+def _notify_and_report(notifier, events):
+    """Send via outbox; return success count and warn on recorded failures."""
+    results = notifier.notify_all(events)
+    failures = getattr(notifier, "failures", [])
+    if failures:
+        print(
+            f"warning: {len(failures)} notification(s) failed; "
+            f"see {Path(notifier.outbox_dir) / 'failures.jsonl'}",
+            file=sys.stderr,
+        )
+    return [r for r in results if isinstance(r, dict) and r.get("eml")], failures
+
+
 def run_demo(db_path="alerts.db", outbox_dir="outbox", report_path="alerts.xlsx"):
     engine = AlertEngine(db_path)
     notifier = FileNotifier(outbox_dir)
-    engine.load_watches(SAMPLE_WATCHES)
-    first = engine.evaluate_batch("2026-02-14", SAMPLE_BATCH_1, now="2026-02-14T09:00:00")
-    second = engine.evaluate_batch("2026-02-15", SAMPLE_BATCH_2, now="2026-02-15T09:00:00")
-    written = notifier.notify_all(second.get("events", []))
-    engine.close()
+    try:
+        engine.load_watches(SAMPLE_WATCHES)
+        first = engine.evaluate_batch("2026-02-14", SAMPLE_BATCH_1, now="2026-02-14T09:00:00")
+        second = engine.evaluate_batch("2026-02-15", SAMPLE_BATCH_2, now="2026-02-15T09:00:00")
+        written, notify_failures = _notify_and_report(notifier, second.get("events", []))
+    finally:
+        engine.close()
     write_report(db_path, report_path)
     _print_summary("demo batch 1", first)
     _print_summary("demo batch 2", second)
@@ -111,7 +140,9 @@ def run_demo(db_path="alerts.db", outbox_dir="outbox", report_path="alerts.xlsx"
         "first": first, "second": second,
         "by_type": dict(total_by_type),
         "total_alerts": sum(total_by_type.values()),
-        "outbox_files": len(written), "report": str(report_path),
+        "outbox_files": len(written),
+        "notification_failures": len(notify_failures),
+        "report": str(report_path),
     }
 
 
@@ -122,27 +153,29 @@ def cmd_demo(args):
 
 def cmd_evaluate(args):
     engine = AlertEngine(args.db)
-    engine.load_watches_csv(args.watches)
-    rows = load_snapshots_csv(args.snapshots)
-    # Group by batch_id when the column exists and no explicit --batch-id given.
-    if args.batch_id:
-        snapshots = load_snapshots_csv(args.snapshots, batch_id=args.batch_id)
-        groups = [(args.batch_id, snapshots)]
-    elif rows and "batch_id" in rows[0]:
-        grouped = {}
-        for row in rows:
-            grouped.setdefault(str(row.get("batch_id")), []).append(row)
-        groups = sorted(grouped.items())
-    else:
-        groups = [(args.batch_id or "batch-1", rows)]
-    notifier = FileNotifier(args.outbox) if args.outbox else None
-    for batch_id, snapshots in groups:
-        captured = snapshots[0].get("captured_at") if snapshots else None
-        summary = engine.evaluate_batch(batch_id, snapshots, now=captured or None)
-        if notifier:
-            notifier.notify_all(summary.get("events", []))
-        _print_summary("evaluate", summary)
-    engine.close()
+    try:
+        engine.load_watches_csv(args.watches)
+        rows = load_snapshots_csv(args.snapshots)
+        # Group by batch_id when the column exists and no explicit --batch-id given.
+        if args.batch_id:
+            snapshots = load_snapshots_csv(args.snapshots, batch_id=args.batch_id)
+            groups = [(args.batch_id, snapshots)]
+        elif rows and "batch_id" in rows[0]:
+            grouped = {}
+            for row in rows:
+                grouped.setdefault(str(row.get("batch_id")), []).append(row)
+            groups = sorted(grouped.items())
+        else:
+            groups = [(args.batch_id or "batch-1", rows)]
+        notifier = FileNotifier(args.outbox) if args.outbox else None
+        for batch_id, snapshots in groups:
+            captured = _first_valid_timestamp(snapshots)
+            summary = engine.evaluate_batch(batch_id, snapshots, now=captured)
+            if notifier:
+                _notify_and_report(notifier, summary.get("events", []))
+            _print_summary("evaluate", summary)
+    finally:
+        engine.close()
     return 0
 
 

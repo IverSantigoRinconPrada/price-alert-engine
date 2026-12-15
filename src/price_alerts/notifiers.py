@@ -4,20 +4,33 @@
 ``FileNotifier`` writes drafts to a local outbox directory (``.jsonl`` and
 ``.eml`` files) so nothing leaves the machine.  ``post_webhook`` performs a
 real HTTP POST, but only when a caller explicitly passes a URL.
+Notifier failures are logged and recorded (``FileNotifier.failures`` +
+``failures.jsonl``), never swallowed silently.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import math
 import re
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 
+logger = logging.getLogger(__name__)
+
 
 def _fmt_price(value):
-    return "n/a" if value is None else f"{float(value):.2f}"
+    if value is None:
+        return "n/a"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "n/a"
+    return f"{number:.2f}" if math.isfinite(number) else "n/a"
 
 
 def build_slack_payload(event, channel=None):
@@ -110,6 +123,7 @@ class FileNotifier:
     def __init__(self, outbox_dir="outbox"):
         self.outbox_dir = Path(outbox_dir)
         self.outbox_dir.mkdir(parents=True, exist_ok=True)
+        self.failures = []
 
     def notify(self, event):
         """Write one event as JSONL + .eml files; return the paths written."""
@@ -127,8 +141,53 @@ class FileNotifier:
 
     send = notify
 
-    def notify_all(self, events):
-        return [self.notify(event) for event in events]
+    def _record_failure(self, failure, event):
+        """Best-effort append to ``failures.jsonl``; never masks the failure."""
+        try:
+            self.outbox_dir.mkdir(parents=True, exist_ok=True)
+            with (self.outbox_dir / "failures.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({**failure, "event": event}, default=str) + "\n")
+        except Exception:
+            logger.exception("FileNotifier could not record failure to failures.jsonl")
+
+    def notify_all(self, events, raise_on_failure=False):
+        """Notify every event, recording per-event failures instead of aborting.
+
+        A failed event neither stops the remaining events nor vanishes
+        silently: it is logged, appended to ``failures.jsonl`` in the
+        outbox, collected in ``self.failures``, and returned as an
+        ``{"eml": None, "jsonl": None, "ok": False, "error": ...}`` entry.
+        Pass ``raise_on_failure=True`` to raise ``RuntimeError`` after all
+        events have been attempted and failures recorded.
+        """
+        self.failures = []
+        results = []
+        for event in events or []:
+            try:
+                results.append(self.notify(event))
+            except Exception as exc:  # recorded below, not swallowed silently
+                sku = event.get("sku", "") if isinstance(event, dict) else ""
+                rule_type = event.get("rule_type", "") if isinstance(event, dict) else ""
+                failure = {
+                    "eml": None,
+                    "jsonl": None,
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "sku": sku,
+                    "rule_type": rule_type,
+                }
+                self.failures.append(failure)
+                results.append(failure)
+                logger.exception(
+                    "FileNotifier failed for sku=%s rule_type=%s", sku, rule_type
+                )
+                self._record_failure(failure, event)
+        if self.failures and raise_on_failure:
+            raise RuntimeError(
+                f"{len(self.failures)} notification(s) failed; "
+                "see failures.jsonl / FileNotifier.failures"
+            )
+        return results
 
     send_all = notify_all
     dispatch = notify_all
@@ -161,8 +220,21 @@ class WebhookNotifier:
 
 
 def post_webhook(url, payload, timeout=10):
-    """POST ``payload`` as JSON to ``url``.  Explicit opt-in only."""
+    """POST ``payload`` as JSON to ``url``.  Explicit opt-in only.
+
+    Failures are logged (scheme + host + exception type only, so a webhook
+    URL containing a token is never written to logs) and then re-raised;
+    they are never swallowed silently.
+    """
     if not url:
         raise ValueError("post_webhook requires an explicit url")
-    response = requests.post(url, json=payload, timeout=timeout)
+    try:
+        response = requests.post(url, json=payload, timeout=timeout)
+    except Exception as exc:
+        parsed = urlparse(str(url))
+        safe_url = f"{parsed.scheme}://{parsed.hostname or ''}"
+        logger.error(
+            "post_webhook failed for %s (%s)", safe_url, type(exc).__name__
+        )
+        raise
     return {"status_code": response.status_code, "ok": response.ok}

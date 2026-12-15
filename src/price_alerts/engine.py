@@ -9,11 +9,15 @@ Guarantees:
 * Cooldown - the same watch + rule cannot fire again within the watch's
   ``cooldown_hours`` window; suppressed candidates are counted, not stored.
 * Determinism - callers inject the clock via ``now=`` so tests are stable.
+* Validation - CSV loaders reject missing required columns by name;
+  snapshot rows with a malformed ``captured_at`` are skipped and counted
+  (``skipped_invalid_timestamps``) instead of being stored.
 """
 
 from __future__ import annotations
 
 import csv
+import math
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,12 +26,31 @@ from .rules import evaluate_watch, parse_bool
 
 
 def _to_float(value, default=None):
+    # Missing/non-numeric/non-finite numbers become ``default`` (documented
+    # coercion, e.g. a NaN price is stored as NULL rather than crashing).
     if value is None or value == "":
         return default
     try:
-        return float(value)
+        result = float(value)
     except (TypeError, ValueError):
         return default
+    return result if math.isfinite(result) else default
+
+
+REQUIRED_WATCH_COLUMNS = frozenset({"sku"})
+REQUIRED_SNAPSHOT_COLUMNS = frozenset({"sku", "price", "in_stock"})
+
+
+def validate_csv_columns(fieldnames, required, kind, path=""):
+    """Raise ``ValueError`` naming any required CSV columns that are absent."""
+    present = {(name or "").strip() for name in (fieldnames or [])}
+    missing = sorted(set(required) - present)
+    if missing:
+        where = f" {path}" if path else ""
+        raise ValueError(
+            f"{kind} CSV{where} is missing required column(s): {', '.join(missing)}"
+        )
+    return True
 
 
 def _to_bool_int(value, default=False):
@@ -165,7 +188,11 @@ class AlertEngine:
 
     def load_watches_csv(self, path):
         with open(path, newline="", encoding="utf-8-sig") as handle:
-            rows = list(csv.DictReader(handle))
+            reader = csv.DictReader(handle)
+            validate_csv_columns(
+                reader.fieldnames, REQUIRED_WATCH_COLUMNS, "watches", str(path)
+            )
+            rows = list(reader)
         return self.load_watches(rows)
 
     def get_watches(self):
@@ -222,10 +249,25 @@ class AlertEngine:
         return (now_dt - last).total_seconds() < float(cooldown_hours) * 3600.0
 
     def evaluate_batch(self, batch_id, snapshots, now=None, watches=None):
-        """Evaluate one snapshot batch.  Re-running ``batch_id`` is a no-op."""
+        """Evaluate one snapshot batch.  Re-running ``batch_id`` is a no-op.
+
+        Edge semantics: an empty ``snapshots`` iterable ingests 0 rows and
+        generates 0 alerts cleanly.  A malformed ``now`` raises ``ValueError``.
+        A row whose present ``captured_at`` is not ISO-8601 is skipped (not
+        ingested, no alerts) and counted in ``skipped_rows`` /
+        ``skipped_invalid_timestamps``; rows with an empty/missing SKU are
+        likewise skipped and counted in ``skipped_rows``.  Negative prices
+        are stored as-is, zero/NaN/infinite/missing prices follow the rule
+        semantics in :mod:`price_alerts.rules`, and missing/``None``
+        ``in_stock`` is treated as out-of-stock.
+        """
         batch_id = str(batch_id)
         now_text = normalize_now(now)
         now_dt = _parse_dt(now_text)
+        if now_dt is None:
+            raise ValueError(
+                f"evaluate_batch requires a valid ISO-8601 'now' timestamp, got {now_text!r}"
+            )
         summary = {
             "batch_id": batch_id,
             "processed_at": now_text,
@@ -233,6 +275,8 @@ class AlertEngine:
             "snapshots_ingested": 0,
             "alerts_generated": 0,
             "suppressed_cooldown": 0,
+            "skipped_rows": 0,
+            "skipped_invalid_timestamps": 0,
             "by_type": {},
             "events": [],
         }
@@ -246,10 +290,22 @@ class AlertEngine:
                       self.conn.execute("SELECT * FROM watches")}
         events = []
         suppressed = 0
-        for snap in snapshots:
+        skipped_rows = 0
+        skipped_invalid_timestamps = 0
+        for snap in snapshots or []:
+            if snap is None or not hasattr(snap, "get"):
+                skipped_rows += 1
+                continue
             sku = str(snap.get("sku", "")).strip()
             if not sku:
+                skipped_rows += 1
                 continue
+            captured_raw = snap.get("captured_at")
+            if captured_raw is not None and captured_raw != "":
+                if _parse_dt(captured_raw) is None:
+                    skipped_rows += 1
+                    skipped_invalid_timestamps += 1
+                    continue
             current = {
                 "sku": sku,
                 "product_name": str(snap.get("product_name") or snap.get("name") or ""),
@@ -302,6 +358,8 @@ class AlertEngine:
             by_type[event["rule_type"]] = by_type.get(event["rule_type"], 0) + 1
         summary["alerts_generated"] = len(events)
         summary["suppressed_cooldown"] = suppressed
+        summary["skipped_rows"] = skipped_rows
+        summary["skipped_invalid_timestamps"] = skipped_invalid_timestamps
         summary["by_type"] = by_type
         summary["events"] = events
         self.conn.execute(
